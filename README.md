@@ -158,7 +158,7 @@ DropDesk/
 
 - **适用场景**：本工具面向**家庭或个人可信局域网 Wi-Fi** 设计。局域网内网 IP 无法申请公开受信任的 HTTPS 证书，传输走明文 HTTP；**不建议在不可信的公共 Wi-Fi 下传输密码、证件照等高敏感信息**，外出使用后请点击「重置口令」。
 - **已内置的安全防线**：
-  - 未授权访问页面、API 与 WebSocket 一律返回 `403`；配对码 5 分钟自动失效，扫码 `/auth` 验证后 `302` 抹参并种 `HttpOnly; SameSite=Lax` HMAC-SHA256 Cookie；
+  - 未授权访问页面、API 与 WebSocket 一律返回 `403`；配对码单次有效且 5 分钟自动失效，扫码通过两步 `/auth`（`GET` 确认页防扫码器预抓取 + `POST` 原子消费）验证后 `302` 抹参并种 `HttpOnly; SameSite=Lax` HMAC-SHA256 Cookie；
   - 写接口与 WebSocket 严格校验 `Origin`（主机 + 端口）及自定义请求头 `X-DropDesk-Client: 1`，防跨端口 CSRF 与跨站 WebSocket 劫持（CSWSH）；
   - 原文件 `/raw` 仅允许白名单光栅图片内联渲染并附加 `Content-Security-Policy: sandbox`，非图片文件一律强制 `attachment` 下载，防同源存储型 XSS；
   - 严格清洗文件名路径穿越与 Windows 保留名，单文件下载短签名绑定 `msg_id` 与 10 分钟有效期，重置口令即集体失效。

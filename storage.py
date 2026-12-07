@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import hashlib
 import json
 import logging
@@ -50,6 +51,23 @@ WINDOWS_RESERVED_NAMES = {
 }
 
 INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
+DISK_SAFETY_MARGIN = 1024 * 1024 * 1024  # 1 GB 磁盘安全水位，避免写满拖垮 SQLite WAL
+MAX_UPLOAD_FILE_SIZE = 20 * 1024 * 1024 * 1024  # 20 GB 单文件上传上限
+
+
+class DiskSpaceError(OSError):
+    """目标磁盘剩余空间低于安全水位或写入遇 ENOSPC 时抛出。"""
+
+    def __init__(self, message: str = "电脑磁盘剩余空间不足，无法继续上传"):
+        super().__init__(errno.ENOSPC, message)
+
+
+def is_enospc_error(exc: BaseException) -> bool:
+    if isinstance(exc, DiskSpaceError):
+        return True
+    if isinstance(exc, OSError):
+        return exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) == 112
+    return False
 
 
 def get_app_data_dir() -> Path:
@@ -175,6 +193,7 @@ class Storage:
         self._conn.row_factory = sqlite3.Row
         self._init_db()
         self.cleanup_stale_chunked_uploads()
+        self.cleanup_stale_root_parts()
         self.cleanup_stale_tmp_zips()
 
     def _init_db(self) -> None:
@@ -269,14 +288,47 @@ class Storage:
         self.save_dir.mkdir(parents=True, exist_ok=True)
         return self.save_dir / f".dropdesk_{uuid.uuid4().hex}.part"
 
+    def check_disk_space(
+        self, required_bytes: int, safety_margin: int = DISK_SAFETY_MARGIN
+    ) -> tuple[bool, int]:
+        """检查保存目录所在分区是否满足 required_bytes + safety_margin。"""
+        self.save_dir.mkdir(parents=True, exist_ok=True)
+        free_bytes = shutil.disk_usage(self.save_dir).free
+        needed = max(0, int(required_bytes)) + max(0, int(safety_margin))
+        return free_bytes >= needed, free_bytes
+
+    def cleanup_stale_root_parts(self, max_age_seconds: float = 48 * 3600) -> int:
+        """启动时清理 save_dir 根目录下遗留超过 max_age_seconds 的 multipart .part 孤儿文件。"""
+        if not self.save_dir.is_dir():
+            return 0
+        now = time.time()
+        cleaned = 0
+        for item in list(self.save_dir.glob(".dropdesk_*.part")):
+            if not item.is_file():
+                continue
+            try:
+                if now - item.stat().st_mtime > max_age_seconds:
+                    item.unlink(missing_ok=True)
+                    cleaned += 1
+            except Exception:
+                pass
+        if cleaned:
+            logging.info("已自动清理 %d 个过期临时上传 .part 文件", cleaned)
+        return cleaned
+
     # ---------------- 分片断点续传管理 ----------------
 
     @staticmethod
     def compute_upload_id(
-        sender: str, file_name: str, file_size: int, last_modified: int
+        sender: str,
+        file_name: str,
+        file_size: int,
+        last_modified: int,
+        content_sample_hash: str = "",
     ) -> str:
         clean_name = sanitize_filename(file_name)
-        raw = f"{sender}|{clean_name}|{int(file_size)}|{int(last_modified)}"
+        sample = str(content_sample_hash or "").strip().lower()
+        raw = f"{sender}|{clean_name}|{int(file_size)}|{int(last_modified)}|{sample}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
     @staticmethod
@@ -291,20 +343,29 @@ class Storage:
                 self._chunk_locks[upload_id] = lock
             return lock
 
-    def _chunk_paths(self, upload_id: str) -> tuple[Path, Path]:
-        self.chunks_dir.mkdir(parents=True, exist_ok=True)
+    def _chunk_paths(self, upload_id: str, ensure_dir: bool = False) -> tuple[Path, Path]:
+        if ensure_dir:
+            self.chunks_dir.mkdir(parents=True, exist_ok=True)
         return (
             self.chunks_dir / f"{upload_id}.part",
             self.chunks_dir / f"{upload_id}.meta.json",
         )
 
     def init_chunked_upload(
-        self, sender: str, file_name: str, file_size: int, last_modified: int
+        self,
+        sender: str,
+        file_name: str,
+        file_size: int,
+        last_modified: int,
+        content_sample_hash: str = "",
     ) -> dict[str, Any]:
-        """初始化或恢复分片续传会话；若已有合法断点则截断半截脏字节并精准返回 offset。"""
+        """初始化或恢复分片续传会话；预检磁盘余量，若已有合法断点则显式截断半截脏字节。"""
         clean_name = sanitize_filename(file_name)
-        upload_id = self.compute_upload_id(sender, clean_name, file_size, last_modified)
-        part_path, meta_path = self._chunk_paths(upload_id)
+        sample_hash = str(content_sample_hash or "").strip().lower()
+        upload_id = self.compute_upload_id(
+            sender, clean_name, file_size, last_modified, sample_hash
+        )
+        part_path, meta_path = self._chunk_paths(upload_id, ensure_dir=True)
 
         with self.get_chunk_lock(upload_id):
             offset = 0
@@ -316,19 +377,30 @@ class Storage:
                         meta.get("file_size") == int(file_size)
                         and meta.get("file_name") == clean_name
                         and meta.get("sender") == sender
+                        and str(meta.get("sample_hash", "")) == sample_hash
                     ):
-                        disk_size = part_path.stat().st_size
-                        recorded = int(meta.get("offset", 0))
-                        safe_offset = max(0, min(recorded, disk_size, int(file_size)))
-                        # 截断任何未确认落盘的多余脏字节，确保断点字节级精确
-                        if disk_size != safe_offset:
-                            with open(part_path, "r+b") as fp:
-                                fp.truncate(safe_offset)
-                        offset = safe_offset
-                        resumed = offset > 0
+                        safe_offset = self.truncate_part_to_offset(upload_id)
+                        if safe_offset is not None:
+                            offset = safe_offset
+                            resumed = offset > 0
                 except Exception as exc:
                     logging.warning("读取断点续传元数据失败，将重新开始 (%s): %s", upload_id, exc)
                     offset = 0
+
+            # 磁盘空间防线：剩余空间至少覆盖本次仍需写入的字节 + 1GB 安全水位
+            remaining_bytes = max(0, int(file_size) - offset)
+            has_space, free_bytes = self.check_disk_space(remaining_bytes)
+            if not has_space:
+                logging.error(
+                    "分片上传空间预检失败 (%s): need=%d + margin=%d, free=%d",
+                    clean_name,
+                    remaining_bytes,
+                    DISK_SAFETY_MARGIN,
+                    free_bytes,
+                )
+                raise DiskSpaceError(
+                    "电脑保存目录所在磁盘剩余空间不足（需预留至少 1 GB 安全空间），请清理磁盘后重试"
+                )
 
             if not resumed and offset == 0:
                 with open(part_path, "wb"):
@@ -340,6 +412,7 @@ class Storage:
                 "file_name": clean_name,
                 "file_size": int(file_size),
                 "last_modified": int(last_modified),
+                "sample_hash": sample_hash,
                 "offset": offset,
                 "updated_at": time.time(),
             }
@@ -358,6 +431,7 @@ class Storage:
             }
 
     def get_chunked_session(self, upload_id: str) -> dict[str, Any] | None:
+        """严格只读查询分片会话状态（绝不修改或截断磁盘上的 .part 文件）。"""
         if not self.is_valid_upload_id(upload_id):
             return None
         part_path, meta_path = self._chunk_paths(upload_id)
@@ -366,17 +440,49 @@ class Storage:
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             disk_size = part_path.stat().st_size
-            safe_offset = max(0, min(int(meta.get("offset", 0)), disk_size, int(meta["file_size"])))
-            if disk_size != safe_offset:
-                with open(part_path, "r+b") as fp:
-                    fp.truncate(safe_offset)
+            safe_offset = max(
+                0, min(int(meta.get("offset", 0)), disk_size, int(meta["file_size"]))
+            )
             meta["offset"] = safe_offset
+            meta["disk_size"] = disk_size
             meta["part_path"] = part_path
             meta["meta_path"] = meta_path
             return meta
         except Exception as exc:
             logging.warning("读取分片会话失败 (%s): %s", upload_id, exc)
             return None
+
+    def truncate_part_to_offset(self, upload_id: str) -> int | None:
+        """显式将 .part 截断到 meta 已确认的安全偏移量。调用方必须已持有该 upload_id 的 chunk lock。"""
+        if not self.is_valid_upload_id(upload_id):
+            return None
+        part_path, meta_path = self._chunk_paths(upload_id)
+        if not meta_path.is_file() or not part_path.is_file():
+            return None
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        disk_size = part_path.stat().st_size
+        safe_offset = max(
+            0, min(int(meta.get("offset", 0)), disk_size, int(meta["file_size"]))
+        )
+        if disk_size != safe_offset:
+            with open(part_path, "r+b") as fp:
+                fp.truncate(safe_offset)
+        return safe_offset
+
+    def remove_chunked_files(self, upload_id: str) -> bool:
+        """清理分片临时文件（.part / .meta.json / .tmp）。调用方必须已持有该 upload_id 的 chunk lock。"""
+        if not self.is_valid_upload_id(upload_id):
+            return False
+        part_path, meta_path = self._chunk_paths(upload_id)
+        removed = False
+        for p in (part_path, meta_path, meta_path.with_suffix(".tmp")):
+            if p.exists():
+                try:
+                    p.unlink(missing_ok=True)
+                    removed = True
+                except Exception:
+                    pass
+        return removed
 
     def save_chunked_offset(self, upload_id: str, new_offset: int) -> None:
         _, meta_path = self._chunk_paths(upload_id)
@@ -409,13 +515,7 @@ class Storage:
                     raise
                 except Exception:
                     pass
-            for p in (part_path, meta_path, meta_path.with_suffix(".tmp")):
-                if p.exists():
-                    try:
-                        p.unlink(missing_ok=True)
-                        removed = True
-                    except Exception:
-                        pass
+            removed = self.remove_chunked_files(upload_id)
         finally:
             lock.release()
         return removed

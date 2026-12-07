@@ -15,8 +15,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import hashlib
 import hmac
+import html
 import io
 import ipaddress
 import json
@@ -32,14 +34,26 @@ from typing import Any, Callable
 from aiohttp import WSMsgType, web
 import segno
 
-from storage import Storage, guess_mime_type
+from storage import (
+    DISK_SAFETY_MARGIN,
+    MAX_UPLOAD_FILE_SIZE,
+    DiskSpaceError,
+    Storage,
+    guess_mime_type,
+    is_enospc_error,
+)
 
 COOKIE_NAME = "dropdesk_session"
 COOKIE_MAX_AGE = 30 * 24 * 3600  # 30 天，避免重启软件重复扫码
-PAIR_TOKEN_TTL = 300  # 配对码 5 分钟有效
+PAIR_TOKEN_TTL = 300  # 配对码 5 分钟有效（一次性两步消费）
 DOWNLOAD_SIG_TTL = 600  # 单文件短下载签名 10 分钟有效
 CHUNK_SIZE = 256 * 1024  # 256 KB 流式写盘块大小
 RESUME_CHUNK_SIZE = 8 * 1024 * 1024  # 8 MB 分片断点续传单片大小
+LARGE_UPLOAD_THRESHOLD = 50 * 1024 * 1024  # > 50 MB 独占 2 个并发槽位
+UPLOAD_SLOT_CAPACITY = 2
+UPLOAD_SLOT_WAIT_TIMEOUT = 2.0  # 等待并发槽位超时 2 秒直接返回 429
+UPLOAD_SAMPLE_MAX_BYTES = 128 * 1024  # 头 64KB + 尾 64KB 采样上限
+UPLOAD_SAMPLE_MAX_B64_LEN = 200_000
 SAFE_INLINE_IMAGE_MIMES = {
     "image/jpeg",
     "image/png",
@@ -83,6 +97,103 @@ UNAUTHORIZED_HTML = """<!doctype html>
 </body>
 </html>
 """
+
+
+PAIR_CONFIRM_HTML = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<title>DropDesk - 正在连接</title>
+<style>
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+         background:#f4f5f7; color:#0f172a; font-family:"Segoe UI Variable","Segoe UI",-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif; padding:24px; box-sizing:border-box; }
+  .card { max-width:360px; width:100%; background:#fff; border:1px solid rgba(15,23,42,.08); border-radius:16px; padding:28px 24px; text-align:center; box-shadow:0 12px 32px -8px rgba(15,23,42,.12); }
+  .icon { width:48px; height:48px; margin:0 auto 14px; border-radius:14px; background:rgba(16,185,129,.12); color:#059669; display:flex; align-items:center; justify-content:center; }
+  h1 { font-size:17px; margin:0 0 8px; font-weight:650; }
+  p { font-size:14px; line-height:1.6; color:#475569; margin:0 0 18px; }
+  button { width:100%; height:42px; border:none; border-radius:10px; background:#059669; color:#fff; font-size:15px; font-weight:600; cursor:pointer; }
+  button:disabled { opacity:.65; cursor:default; }
+  @media (prefers-color-scheme: dark) {
+    body { background:#0d0f12; color:#f1f5f9; }
+    .card { background:#1c2028; border-color:rgba(255,255,255,.09); box-shadow:0 24px 48px -12px rgba(0,0,0,.6); }
+    .icon { background:rgba(16,185,129,.18); color:#34d399; }
+    p { color:#94a3b8; }
+    button { background:#10b981; color:#052e16; }
+  }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="icon">
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/>
+      </svg>
+    </div>
+    <h1>正在连接 DropDesk</h1>
+    <p>验证一次性配对凭证中，如未自动跳转请点击下方按钮确认连接。</p>
+    <form id="pair-form" method="post" action="/auth">
+      <input type="hidden" name="token" value="__TOKEN__" />
+      <button id="pair-btn" type="submit">确认连接</button>
+    </form>
+  </div>
+  <script>
+    (function () {
+      var form = document.getElementById("pair-form");
+      var btn = document.getElementById("pair-btn");
+      var submitted = false;
+      function submitOnce() {
+        if (submitted || !form) return;
+        submitted = true;
+        if (btn) { btn.disabled = true; btn.textContent = "正在进入..."; }
+        form.submit();
+      }
+      if (form) {
+        form.addEventListener("submit", function (e) {
+          if (submitted) { e.preventDefault(); return; }
+          submitted = true;
+          if (btn) { btn.disabled = true; btn.textContent = "正在进入..."; }
+        });
+      }
+      setTimeout(submitOnce, 50);
+    })();
+  </script>
+</body>
+</html>
+"""
+
+
+class _UploadSlotLimiter:
+    """全局上传权重并发限流器（总槽位 2：普通文件 1 槽、>50MB 占 2 槽，超时不阻塞）。"""
+
+    def __init__(self, capacity: int = UPLOAD_SLOT_CAPACITY):
+        self.capacity = max(1, int(capacity))
+        self._used = 0
+        self._cond = asyncio.Condition()
+
+    async def acquire(
+        self, weight: int, timeout: float = UPLOAD_SLOT_WAIT_TIMEOUT
+    ) -> bool:
+        need = max(1, min(int(weight), self.capacity))
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, float(timeout))
+        async with self._cond:
+            while self._used + need > self.capacity:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    return False
+                try:
+                    await asyncio.wait_for(self._cond.wait(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    return False
+            self._used += need
+            return True
+
+    async def release(self, weight: int) -> None:
+        need = max(1, min(int(weight), self.capacity))
+        async with self._cond:
+            self._used = max(0, self._used - need)
+            self._cond.notify_all()
 
 
 def _is_virtual_or_tun_ip(ip_str: str) -> bool:
@@ -184,6 +295,7 @@ class DropDeskServer:
 
         self.active_ws: dict[web.WebSocketResponse, str] = {}  # ws -> role
         self.active_uploads: set[asyncio.Task[Any]] = set()
+        self._upload_limiter = _UploadSlotLimiter(UPLOAD_SLOT_CAPACITY)
         self._ready_event = threading.Event()
         self._start_error: Exception | None = None
         self._stopped = False
@@ -357,7 +469,8 @@ class DropDeskServer:
             middlewares=[self._auth_middleware],
         )
         app.router.add_get("/desktop-entry", self._handle_desktop_entry)
-        app.router.add_get("/auth", self._handle_auth)
+        app.router.add_get("/auth", self._handle_auth_get)
+        app.router.add_post("/auth", self._handle_auth_post)
         app.router.add_post("/internal/activate", self._handle_internal_activate)
 
         app.router.add_get("/", self._handle_index)
@@ -610,7 +723,8 @@ class DropDeskServer:
         )
         return resp
 
-    async def _handle_auth(self, request: web.Request) -> web.StreamResponse:
+    async def _handle_auth_get(self, request: web.Request) -> web.StreamResponse:
+        """两步配对第一步（GET）：仅校验有效性并展示确认页，不消耗 token（防扫码器预抓取提前失效）。"""
         self._cleanup_expired_pair_tokens()
         token = request.query.get("token", "")
         valid = False
@@ -621,13 +735,58 @@ class DropDeskServer:
                     valid = True
 
         if not valid:
-            html = UNAUTHORIZED_HTML.replace("__TITLE__", "配对二维码已过期").replace(
+            html_body = UNAUTHORIZED_HTML.replace("__TITLE__", "配对二维码已过期或已使用").replace(
                 "__DESC__",
-                "二维码 5 分钟内有效，或在电脑端已被重置。请在电脑端重新点击二维码按钮再扫一次。",
+                "配对码仅单次有效且 5 分钟后自动过期。请在电脑端重新点击二维码按钮生成新码再扫。",
             )
-            return web.Response(text=html, status=403, content_type="text/html")
+            return web.Response(
+                text=html_body,
+                status=403,
+                content_type="text/html",
+                headers={"Cache-Control": "no-store"},
+            )
+
+        confirm_html = PAIR_CONFIRM_HTML.replace("__TOKEN__", html.escape(token, quote=True))
+        return web.Response(
+            text=confirm_html,
+            status=200,
+            content_type="text/html",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def _handle_auth_post(self, request: web.Request) -> web.StreamResponse:
+        """两步配对第二步（POST）：同源校验并原子消费一次性 token，种 Cookie 后 302 回首页。"""
+        if not self._is_same_origin(request):
+            return web.Response(text="Forbidden", status=403)
+
+        self._cleanup_expired_pair_tokens()
+        try:
+            form = await request.post()
+        except Exception:
+            form = {}
+        token = str(form.get("token") or "")
+
+        consumed = False
+        if token:
+            with self._secret_lock:
+                exp = self._pair_tokens.pop(token, None)
+                if exp is not None and exp > time.monotonic():
+                    consumed = True
+
+        if not consumed:
+            html_body = UNAUTHORIZED_HTML.replace("__TITLE__", "配对二维码已过期或已使用").replace(
+                "__DESC__",
+                "该一次性配对码已被使用或超过 5 分钟有效期。请在电脑端重新点击二维码按钮再扫一次。",
+            )
+            return web.Response(
+                text=html_body,
+                status=403,
+                content_type="text/html",
+                headers={"Cache-Control": "no-store"},
+            )
 
         resp = web.HTTPFound("/")
+        resp.headers["Cache-Control"] = "no-store"
         resp.set_cookie(
             COOKIE_NAME,
             self._sign_session("mobile"),
@@ -714,7 +873,8 @@ class DropDeskServer:
         return web.json_response({"ok": True, "pair": self.create_pair_payload()})
 
     async def _handle_list_messages(self, request: web.Request) -> web.Response:
-        limit = int(request.query.get("limit", "50"))
+        limit_raw = request.query.get("limit", "")
+        limit = int(limit_raw) if limit_raw.isdigit() else 50
         before_raw = request.query.get("before_id")
         after_raw = request.query.get("after_id")
         before_id = int(before_raw) if before_raw and before_raw.isdigit() else None
@@ -746,12 +906,48 @@ class DropDeskServer:
         return web.json_response({"message": msg})
 
     async def _handle_upload(self, request: web.Request) -> web.Response:
+        content_len = request.content_length
+        if content_len is not None and content_len > MAX_UPLOAD_FILE_SIZE:
+            return web.json_response(
+                {"error": "文件体积超出单文件 20 GB 上限"}, status=413
+            )
+
+        slot_weight = (
+            2 if (content_len is not None and content_len > LARGE_UPLOAD_THRESHOLD) else 1
+        )
         current_task = asyncio.current_task()
         if current_task is not None:
             self.active_uploads.add(current_task)
 
+        slot_acquired = False
         part_path: Path | None = None
         try:
+            slot_acquired = await self._upload_limiter.acquire(
+                slot_weight, UPLOAD_SLOT_WAIT_TIMEOUT
+            )
+            if not slot_acquired:
+                return web.json_response(
+                    {"error": "当前上传任务较忙，请稍后自动重试"},
+                    status=429,
+                    headers={"Retry-After": "3"},
+                )
+            # 磁盘空间预检（含 1GB 安全水位）
+            est_bytes = int(content_len) if (content_len is not None and content_len > 0) else 0
+            has_space, free_bytes = await asyncio.to_thread(
+                self.storage.check_disk_space, est_bytes
+            )
+            if not has_space:
+                logging.error(
+                    "multipart 上传空间预检失败: est=%d + margin=%d, free=%d",
+                    est_bytes,
+                    DISK_SAFETY_MARGIN,
+                    free_bytes,
+                )
+                return web.json_response(
+                    {"error": "电脑保存目录所在磁盘剩余空间不足（需预留至少 1 GB 安全空间）"},
+                    status=507,
+                )
+
             reader = await request.multipart()
             if reader is None:
                 return web.json_response({"error": "缺少上传文件"}, status=400)
@@ -771,12 +967,23 @@ class DropDeskServer:
             raw_filename = file_field.filename or f"upload_{int(time.time())}"
             part_path = self.storage.create_part_path()
 
-            # 流式边收边写盘，避免大文件占内存
+            # 流式边收边写盘，严格累计总字节防超 20GB 与 ENOSPC
+            written = 0
             with open(part_path, "wb") as fp:
                 while True:
                     chunk = await file_field.read_chunk(CHUNK_SIZE)
                     if not chunk:
                         break
+                    written += len(chunk)
+                    if written > MAX_UPLOAD_FILE_SIZE:
+                        logging.warning(
+                            "multipart 上传超出单文件大小上限 (%s, >%d 字节)",
+                            raw_filename,
+                            MAX_UPLOAD_FILE_SIZE,
+                        )
+                        return web.json_response(
+                            {"error": "文件体积超出单文件 20 GB 上限"}, status=413
+                        )
                     await asyncio.to_thread(fp.write, chunk)
 
             final_path, final_name = await asyncio.to_thread(
@@ -798,6 +1005,14 @@ class DropDeskServer:
         except asyncio.CancelledError:
             logging.info("上传任务已取消，清理临时 .part 文件")
             raise
+        except OSError as exc:
+            if is_enospc_error(exc):
+                logging.error("multipart 上传写盘遇磁盘已满 (ENOSPC): %s", exc)
+                return web.json_response(
+                    {"error": "电脑磁盘空间已满，上传已中止并清理临时文件"}, status=507
+                )
+            logging.warning("上传中断或失败: %s", exc)
+            return web.json_response({"error": f"上传中断或失败: {exc}"}, status=500)
         except Exception as exc:
             logging.warning("上传中断或失败: %s", exc)
             return web.json_response({"error": f"上传中断或失败: {exc}"}, status=500)
@@ -809,6 +1024,8 @@ class DropDeskServer:
                     part_path.unlink(missing_ok=True)
                 except Exception:
                     pass
+            if slot_acquired:
+                await self._upload_limiter.release(slot_weight)
 
     # ---------------- 分片断点续传接口 ----------------
 
@@ -825,14 +1042,41 @@ class DropDeskServer:
             return web.json_response({"error": "无效的文件大小或修改时间"}, status=400)
         if not file_name or file_size <= 0:
             return web.json_response({"error": "文件名或文件大小无效"}, status=400)
+        if file_size > MAX_UPLOAD_FILE_SIZE:
+            return web.json_response(
+                {"error": "文件体积超出单文件 20 GB 上限"}, status=413
+            )
 
-        info = await asyncio.to_thread(
-            self.storage.init_chunked_upload,
-            request["role"],
-            file_name,
-            file_size,
-            last_modified,
-        )
+        # 内容头尾采样（base64 -> Python sha256），规避非安全上下文无 crypto.subtle 问题并防同名误续传
+        content_sample_hash = ""
+        sample_b64 = body.get("sample_b64")
+        if sample_b64 is not None and sample_b64 != "":
+            if not isinstance(sample_b64, str) or len(sample_b64) > UPLOAD_SAMPLE_MAX_B64_LEN:
+                return web.json_response({"error": "无效的文件采样数据"}, status=400)
+            try:
+                sample_bytes = base64.b64decode(sample_b64, validate=True)
+            except (binascii.Error, ValueError):
+                return web.json_response({"error": "无效的文件采样编码"}, status=400)
+            if len(sample_bytes) > UPLOAD_SAMPLE_MAX_BYTES:
+                return web.json_response({"error": "文件采样大小超出上限"}, status=400)
+            content_sample_hash = hashlib.sha256(sample_bytes).hexdigest()
+
+        try:
+            info = await asyncio.to_thread(
+                self.storage.init_chunked_upload,
+                request["role"],
+                file_name,
+                file_size,
+                last_modified,
+                content_sample_hash,
+            )
+        except OSError as exc:
+            if is_enospc_error(exc):
+                logging.error("分片初始化磁盘空间不足 (%s): %s", file_name, exc)
+                return web.json_response({"error": str(exc.strerror or exc)}, status=507)
+            logging.warning("分片初始化失败 (%s): %s", file_name, exc)
+            return web.json_response({"error": f"初始化上传失败: {exc}"}, status=500)
+
         return web.json_response(
             {
                 "upload_id": info["upload_id"],
@@ -851,20 +1095,41 @@ class DropDeskServer:
             return web.json_response({"error": "无效的分片参数"}, status=400)
         req_offset = int(offset_raw)
 
+        # 严格只读预查会话以确定权重，避免持单文件锁等待全局并发槽位
+        pre_session = await asyncio.to_thread(self.storage.get_chunked_session, upload_id)
+        if not pre_session:
+            return web.json_response({"error": "上传会话不存在或已过期"}, status=404)
+        if pre_session.get("sender") != request["role"]:
+            return web.json_response({"error": "会话权限不匹配"}, status=403)
+
+        slot_weight = (
+            2 if int(pre_session["file_size"]) > LARGE_UPLOAD_THRESHOLD else 1
+        )
         current_task = asyncio.current_task()
         if current_task is not None:
             self.active_uploads.add(current_task)
 
         lock = self.storage.get_chunk_lock(upload_id)
+        slot_acquired = False
         acquired = False
         part_path: Path | None = None
         committed = False
+        cleaned_on_enospc = False
         try:
+            slot_acquired = await self._upload_limiter.acquire(
+                slot_weight, UPLOAD_SLOT_WAIT_TIMEOUT
+            )
+            if not slot_acquired:
+                return web.json_response(
+                    {"error": "当前上传任务较忙，请稍后自动重试"},
+                    status=429,
+                    headers={"Retry-After": "3"},
+                )
             acquired = await asyncio.to_thread(lock.acquire, True, 10.0)
             if not acquired:
                 return web.json_response({"error": "同一文件正在写入，请稍后重试"}, status=409)
 
-            session = self.storage.get_chunked_session(upload_id)
+            session = await asyncio.to_thread(self.storage.get_chunked_session, upload_id)
             if not session:
                 return web.json_response({"error": "上传会话不存在或已过期"}, status=404)
             if session.get("sender") != request["role"]:
@@ -898,7 +1163,7 @@ class DropDeskServer:
                 raise ConnectionError(f"分片未收完整 ({written}/{expected_len})")
 
             new_offset = cur_offset + written
-            self.storage.save_chunked_offset(upload_id, new_offset)
+            await asyncio.to_thread(self.storage.save_chunked_offset, upload_id, new_offset)
             committed = True
             return web.json_response({"offset": new_offset, "file_size": file_size})
 
@@ -907,20 +1172,41 @@ class DropDeskServer:
             raise
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
+        except OSError as exc:
+            if is_enospc_error(exc):
+                logging.error("分片写盘遇磁盘已满 (ENOSPC, %s): %s", upload_id, exc)
+                if acquired:
+                    await asyncio.to_thread(self.storage.remove_chunked_files, upload_id)
+                    cleaned_on_enospc = True
+                return web.json_response(
+                    {"error": "电脑磁盘空间已满，分片上传已中止并清理临时文件"}, status=507
+                )
+            logging.warning("分片写入中断 (%s): %s", upload_id, exc)
+            return web.json_response({"error": f"分片传输中断: {exc}"}, status=500)
         except Exception as exc:
             logging.warning("分片写入中断 (%s): %s", upload_id, exc)
             return web.json_response({"error": f"分片传输中断: {exc}"}, status=500)
         finally:
             if current_task is not None:
                 self.active_uploads.discard(current_task)
-            # 若本片未完整提交，精确截断回滚到上一已确认断点，绝不污染 .part
-            if acquired and not committed and part_path is not None and part_path.is_file():
+            # 若本片未完整提交且非满盘删除，显式截断回滚到上一已确认断点
+            if (
+                acquired
+                and not committed
+                and not cleaned_on_enospc
+                and part_path is not None
+                and part_path.is_file()
+            ):
                 try:
-                    self.storage.get_chunked_session(upload_id)
+                    await asyncio.to_thread(
+                        self.storage.truncate_part_to_offset, upload_id
+                    )
                 except Exception:
                     pass
             if acquired:
                 lock.release()
+            if slot_acquired:
+                await self._upload_limiter.release(slot_weight)
 
     async def _handle_upload_complete(self, request: web.Request) -> web.Response:
         try:
@@ -943,17 +1229,33 @@ class DropDeskServer:
             return web.json_response({"error": str(exc)}, status=404)
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
+        except OSError as exc:
+            if is_enospc_error(exc):
+                logging.error("分片合并落盘遇磁盘已满 (%s): %s", upload_id, exc)
+                return web.json_response(
+                    {"error": "电脑磁盘空间已满，文件落盘失败"}, status=507
+                )
+            logging.exception("完成分片合并失败 (%s)", upload_id)
+            return web.json_response({"error": f"文件落盘失败: {exc}"}, status=500)
         except Exception as exc:
             logging.exception("完成分片合并失败 (%s)", upload_id)
             return web.json_response({"error": f"文件落盘失败: {exc}"}, status=500)
 
-        row = await asyncio.to_thread(
-            self.storage.add_file_message,
-            sender,
-            final_path,
-            final_name,
-            "saved",
-        )
+        try:
+            row = await asyncio.to_thread(
+                self.storage.add_file_message,
+                sender,
+                final_path,
+                final_name,
+                "saved",
+            )
+        except OSError as exc:
+            if is_enospc_error(exc):
+                logging.error("登记分片文件时磁盘空间已满 (%s): %s", upload_id, exc)
+                return web.json_response(
+                    {"error": "电脑磁盘空间不足，消息保存失败"}, status=507
+                )
+            raise
         msg = self.serialize_message(row)
         await self.broadcast({"type": "message", "data": msg})
         return web.json_response({"message": msg})

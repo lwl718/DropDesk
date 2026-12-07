@@ -4,7 +4,9 @@
   const LARGE_FILE_THRESHOLD = 50 * 1024 * 1024; // 50 MB：单文件 > 50MB 串行上传
   const CHUNKED_THRESHOLD = 16 * 1024 * 1024; // 16 MB：>= 16MB 自动走 8MB 分片断点续传
   const DEFAULT_CHUNK_SIZE = 8 * 1024 * 1024;
+  const UPLOAD_SAMPLE_BYTES = 64 * 1024; // 头尾各采样 64KB 防同名误续传（纯字节采样，兼容 HTTP 局域网）
   const MAX_CHUNK_AUTO_RETRIES = 3;
+  const MAX_RATE_LIMIT_RETRIES = 10;
   const MAX_CONCURRENT_UPLOADS = 2;
   const HEARTBEAT_INTERVAL_MS = 15000;
   const PONG_TIMEOUT_MS = 8000;
@@ -1181,6 +1183,43 @@
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
+  function readBlobBytes(blob) {
+    if (typeof blob.arrayBuffer === "function") {
+      return blob.arrayBuffer().then((buf) => new Uint8Array(buf));
+    }
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(new Uint8Array(reader.result));
+      reader.onerror = () => reject(reader.error || new Error("读取文件失败"));
+      reader.readAsArrayBuffer(blob);
+    });
+  }
+
+  function bytesToBase64(bytes) {
+    const step = 8192;
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += step) {
+      const slice = bytes.subarray(i, Math.min(i + step, bytes.length));
+      binary += String.fromCharCode.apply(null, slice);
+    }
+    return btoa(binary);
+  }
+
+  async function buildFileSampleBase64(file) {
+    const size = Number(file.size || 0);
+    if (size <= 0) return "";
+    if (size <= UPLOAD_SAMPLE_BYTES) {
+      const all = await readBlobBytes(file.slice(0, size));
+      return bytesToBase64(all);
+    }
+    const head = await readBlobBytes(file.slice(0, UPLOAD_SAMPLE_BYTES));
+    const tail = await readBlobBytes(file.slice(size - UPLOAD_SAMPLE_BYTES, size));
+    const combined = new Uint8Array(head.length + tail.length);
+    combined.set(head, 0);
+    combined.set(tail, head.length);
+    return bytesToBase64(combined);
+  }
+
   function sendChunkXhr(task, uploadId, offset, blob, onProgress) {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
@@ -1194,7 +1233,8 @@
         try {
           data = JSON.parse(xhr.responseText || "{}");
         } catch (_) {}
-        resolve({ status: xhr.status, data });
+        const retryAfter = Number(xhr.getResponseHeader("Retry-After") || 0);
+        resolve({ status: xhr.status, data, retryAfter });
       };
       xhr.onerror = () => {
         if (task.activeXhr === xhr) task.activeXhr = null;
@@ -1219,6 +1259,20 @@
   async function runChunkedUpload(task, finish, markError) {
     const file = task.file;
     let autoRetries = 0;
+    let rateLimitRetries = 0;
+
+    if (typeof task.sampleB64 !== "string") {
+      try {
+        task.sampleB64 = await buildFileSampleBase64(file);
+      } catch (err) {
+        if (task.cancelled) {
+          finish();
+          return;
+        }
+        markError(err.message || "读取文件失败");
+        return;
+      }
+    }
 
     while (!task.cancelled) {
       try {
@@ -1229,6 +1283,7 @@
             file_name: file.name || `upload_${Date.now()}`,
             file_size: file.size,
             last_modified: Number(file.lastModified || 0),
+            sample_b64: task.sampleB64,
           }),
         });
         if (task.cancelled) {
@@ -1293,6 +1348,22 @@
             markError("配对已失效");
             return;
           }
+          if (res.status === 413 || res.status === 507) {
+            markError(res.data.error || (res.status === 507 ? "电脑磁盘空间不足" : "文件超出大小上限"));
+            return;
+          }
+          if (res.status === 429) {
+            rateLimitRetries += 1;
+            if (rateLimitRetries > MAX_RATE_LIMIT_RETRIES) {
+              markError("电脑端上传繁忙，请稍后重试");
+              return;
+            }
+            const waitSec = Math.max(1, Math.min(15, Number(res.retryAfter || 3)));
+            const pct = Math.min(99, Math.round((offset / file.size) * 100));
+            task._subEl.textContent = `${formatBytes(file.size)} · ${pct}% · 排队等待 ${waitSec}s 后续传...`;
+            await sleepMs(waitSec * 1000);
+            continue;
+          }
           if (res.status === 409 && typeof res.data.offset === "number") {
             offset = res.data.offset;
             task.offset = offset;
@@ -1305,6 +1376,7 @@
           offset = Number(res.data.offset);
           task.offset = offset;
           autoRetries = 0; // 每成功一片重置自动重试计数
+          rateLimitRetries = 0;
           const pct = Math.min(99, Math.round((offset / file.size) * 100));
           task.progress = pct;
           task._fillEl.style.width = `${pct}%`;
@@ -1322,6 +1394,10 @@
           body: JSON.stringify({ upload_id: uploadId }),
         });
         const compData = await compResp.json();
+        if (compResp.status === 413 || compResp.status === 507) {
+          markError(compData.error || "电脑磁盘空间不足");
+          return;
+        }
         if (!compResp.ok) {
           throw new Error(compData.error || "合并落盘失败");
         }
@@ -1360,84 +1436,113 @@
   }
 
   function runSingleUpload(task, finish, markError) {
-    const xhr = new XMLHttpRequest();
-    task.activeXhr = xhr;
-    const form = new FormData();
-    form.append("file", task.file, task.file.name || `upload_${Date.now()}`);
+    let rateLimitRetries = 0;
 
-    let lastLoaded = 0;
-    let lastTime = performance.now();
-
-    xhr.upload.onprogress = (ev) => {
-      if (!ev.lengthComputable) return;
-      const pct = Math.min(99, Math.round((ev.loaded / ev.total) * 100));
-      const now = performance.now();
-      const dt = (now - lastTime) / 1000;
-      let speedLabel = "";
-      if (dt >= 0.3) {
-        const bps = (ev.loaded - lastLoaded) / dt;
-        speedLabel = ` · ${formatBytes(bps)}/s`;
-        lastLoaded = ev.loaded;
-        lastTime = now;
-      }
-      task._fillEl.style.width = `${pct}%`;
-      if (speedLabel || pct !== task.progress) {
-        task.progress = pct;
-        task._subEl.textContent = `${formatBytes(task.file.size)} · ${pct}%${speedLabel}`;
-      }
-    };
-
-    xhr.onload = () => {
-      if (task.activeXhr === xhr) task.activeXhr = null;
+    function attempt() {
       if (task.cancelled) {
         finish();
         return;
       }
-      if (xhr.status === 403) {
-        handleAuthInvalid();
-        markError("配对已失效");
-        return;
-      }
-      if (xhr.status >= 200 && xhr.status < 300) {
-        try {
-          const data = JSON.parse(xhr.responseText);
-          task.node.remove();
-          if (data.message) {
-            upsertMessages([data.message], { autoScroll: true });
-          }
+      const xhr = new XMLHttpRequest();
+      task.activeXhr = xhr;
+      const form = new FormData();
+      form.append("file", task.file, task.file.name || `upload_${Date.now()}`);
+
+      let lastLoaded = 0;
+      let lastTime = performance.now();
+
+      xhr.upload.onprogress = (ev) => {
+        if (!ev.lengthComputable) return;
+        const pct = Math.min(99, Math.round((ev.loaded / ev.total) * 100));
+        const now = performance.now();
+        const dt = (now - lastTime) / 1000;
+        let speedLabel = "";
+        if (dt >= 0.3) {
+          const bps = (ev.loaded - lastLoaded) / dt;
+          speedLabel = ` · ${formatBytes(bps)}/s`;
+          lastLoaded = ev.loaded;
+          lastTime = now;
+        }
+        task._fillEl.style.width = `${pct}%`;
+        if (speedLabel || pct !== task.progress) {
+          task.progress = pct;
+          task._subEl.textContent = `${formatBytes(task.file.size)} · ${pct}%${speedLabel}`;
+        }
+      };
+
+      xhr.onload = () => {
+        if (task.activeXhr === xhr) task.activeXhr = null;
+        if (task.cancelled) {
           finish();
           return;
+        }
+        if (xhr.status === 403) {
+          handleAuthInvalid();
+          markError("配对已失效");
+          return;
+        }
+        if (xhr.status === 429) {
+          rateLimitRetries += 1;
+          if (rateLimitRetries > MAX_RATE_LIMIT_RETRIES) {
+            markError("电脑端上传繁忙，请稍后重试");
+            return;
+          }
+          const waitSec = Math.max(
+            1,
+            Math.min(15, Number(xhr.getResponseHeader("Retry-After") || 3))
+          );
+          task.progress = 0;
+          task._fillEl.style.width = "0%";
+          task._subEl.textContent = `${formatBytes(task.file.size)} · 排队等待 ${waitSec}s 后自动重试...`;
+          sleepMs(waitSec * 1000).then(() => {
+            if (!task.cancelled) attempt();
+            else finish();
+          });
+          return;
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          try {
+            const data = JSON.parse(xhr.responseText);
+            task.node.remove();
+            if (data.message) {
+              upsertMessages([data.message], { autoScroll: true });
+            }
+            finish();
+            return;
+          } catch (_) {}
+        }
+        let msg = "上传失败";
+        try {
+          const data = JSON.parse(xhr.responseText);
+          if (data.error) msg = data.error;
         } catch (_) {}
-      }
-      let msg = "上传失败";
-      try {
-        const data = JSON.parse(xhr.responseText);
-        if (data.error) msg = data.error;
-      } catch (_) {}
-      markError(msg);
-    };
+        markError(msg);
+      };
 
-    xhr.onerror = () => {
-      if (task.activeXhr === xhr) task.activeXhr = null;
-      if (task.cancelled) {
-        finish();
-        return;
-      }
-      markError("网络中断，可点击重试");
-    };
-    xhr.onabort = () => {
-      if (task.activeXhr === xhr) task.activeXhr = null;
-      if (task.cancelled) {
-        finish();
-        return;
-      }
-      markError("上传已取消");
-    };
+      xhr.onerror = () => {
+        if (task.activeXhr === xhr) task.activeXhr = null;
+        if (task.cancelled) {
+          finish();
+          return;
+        }
+        markError("网络中断，可点击重试");
+      };
+      xhr.onabort = () => {
+        if (task.activeXhr === xhr) task.activeXhr = null;
+        if (task.cancelled) {
+          finish();
+          return;
+        }
+        markError("上传已取消");
+      };
 
-    xhr.open("POST", "/api/upload", true);
-    xhr.withCredentials = true;
-    xhr.setRequestHeader("X-DropDesk-Client", "1");
-    xhr.send(form);
+      xhr.open("POST", "/api/upload", true);
+      xhr.withCredentials = true;
+      xhr.setRequestHeader("X-DropDesk-Client", "1");
+      xhr.send(form);
+    }
+
+    attempt();
   }
 
   function startUploadTask(task) {
