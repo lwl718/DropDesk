@@ -1,0 +1,29 @@
+# Python virtual environments & bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Local user configuration (use config.example.json as template)
+config.json
+
+# Runtime state, databases, logs & temporary transfers
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.log.*
+*.part
+*.zip
+runtime.json
+.dropdesk_uploads/
+.dropdesk_tmp_zips/
+EBWebView/
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

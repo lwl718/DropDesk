@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <meta id="meta-theme-color" name="theme-color" content="#ffffff" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <title>DropDesk 文件传输助手</title>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("dropdesk_theme");
+        var dark = saved
+          ? saved === "dark"
+          : window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        var theme = dark ? "dark" : "light";
+        document.documentElement.dataset.theme = theme;
+        var meta = document.getElementById("meta-theme-color");
+        if (meta) meta.setAttribute("content", dark ? "#14171c" : "#ffffff");
+      } catch (_) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <!-- LUCIDE_SPRITE -->
+  <div id="app" class="ld-shell">
+    <!-- 顶部栏（常规模式） -->
+    <header id="normal-header" class="ld-header">
+      <div class="ld-header-inner">
+        <div class="ld-header-left">
+          <div class="ld-brand-row">
+            <span class="ld-title">DropDesk</span>
+            <span id="conn-pill" class="ld-status-pill ld-status-pill--connecting" role="status" aria-live="polite">
+              <span id="conn-dot" class="ld-dot" aria-hidden="true"></span>
+              <span id="conn-sub" class="ld-status-text">正在连接...</span>
+            </span>
+          </div>
+        </div>
+        <div class="ld-header-actions">
+          <button id="btn-batch" class="ld-icon-btn" type="button" title="批量处理（多选）" aria-label="批量处理">
+            <svg class="ld-ico" aria-hidden="true"><use href="#lucide-list-checks"></use></svg>
+          </button>
+          <button id="btn-theme" class="ld-icon-btn" type="button" title="切换深色或浅色模式" aria-label="切换深色或浅色模式">
+            <svg id="theme-ico" class="ld-ico" aria-hidden="true"><use href="#lucide-moon"></use></svg>
+          </button>
+          <button id="btn-qr" class="ld-icon-btn desktop-only" type="button" title="手机扫码连接" aria-label="手机扫码连接">
+            <svg class="ld-ico" aria-hidden="true"><use href="#lucide-qr-code"></use></svg>
+          </button>
+          <button id="btn-open-dir" class="ld-icon-btn desktop-only" type="button" title="打开保存目录" aria-label="打开保存目录">
+            <svg class="ld-ico" aria-hidden="true"><use href="#lucide-folder-open"></use></svg>
+          </button>
+          <!-- From Uiverse.io by vinodjangid07 - https://uiverse.io/vinodjangid07/smart-emu-83
+               MIT License, Copyright (c) vinodjangid07 (Vinod Jangid) -->
+          <button id="btn-clear" class="ld-emu-del ld-emu-del--header" type="button" data-label="清空" title="清空历史记录" aria-label="清空历史记录">
+            <svg viewBox="0 0 448 512" class="ld-emu-svg" aria-hidden="true"><path d="M135.2 17.7L128 32H32C14.3 32 0 46.3 0 64S14.3 96 32 96H416c17.7 0 32-14.3 32-32s-14.3-32-32-32H320l-7.2-14.3C307.4 6.8 296.3 0 284.2 0H163.8c-12.1 0-23.2 6.8-28.6 17.7zM416 128H32L53.2 467c1.6 25.3 22.6 45 47.9 45H346.9c25.3 0 46.3-19.7 47.9-45L416 128z"></path></svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- 顶部栏（批量选择模式） -->
+    <header id="batch-header" class="ld-header ld-header--batch" hidden>
+      <div class="ld-header-inner">
+        <div class="ld-header-left">
+          <span id="batch-count" class="ld-title ld-tabular">已选 0 项</span>
+        </div>
+        <div class="ld-header-actions ld-batch-head-actions">
+          <button id="btn-batch-select-all" class="ld-btn ld-btn--ghost ld-btn--sm" type="button">全选</button>
+          <button id="btn-batch-done" class="ld-btn ld-btn--primary ld-btn--sm" type="button">完成</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- 断线/配对失效提醒条 -->
+    <div id="banner-offline" class="ld-banner ld-banner--warn" role="alert" hidden>
+      <div class="ld-banner-inner">
+        <svg class="ld-ico ld-ico--sm" aria-hidden="true"><use href="#lucide-wifi-off"></use></svg>
+        <span id="banner-offline-text">连接已断开，正在重连...</span>
+      </div>
+    </div>
+
+    <!-- 消息时间流 -->
+    <main id="chat-scroll" class="ld-chat" aria-label="传输消息流">
+      <div class="ld-chat-inner">
+        <div id="load-more-wrap" class="ld-load-more" hidden>
+          <button id="btn-load-more" class="ld-btn ld-btn--secondary ld-btn--sm" type="button">加载更早记录</button>
+        </div>
+
+        <div id="empty-state" class="ld-empty" hidden>
+          <div class="ld-empty-card">
+            <div class="ld-empty-icon">
+              <svg class="ld-ico ld-ico--xl" aria-hidden="true"><use href="#lucide-wifi"></use></svg>
+            </div>
+            <h1 class="ld-empty-title">局域网无损文件传输</h1>
+            <p id="empty-hint" class="ld-empty-desc">支持发送文字、原图与任意大文件，数据仅在局域网内高速直传。</p>
+            <div class="ld-empty-chips desktop-only">
+              <span class="ld-chip">拖入文件零拷贝发送</span>
+              <span class="ld-chip">Ctrl+V 粘贴截图</span>
+              <span class="ld-chip">大文件断点续传</span>
+            </div>
+          </div>
+        </div>
+
+        <div id="message-list" class="ld-msg-list"></div>
+        <div id="upload-list" class="ld-msg-list ld-upload-list"></div>
+      </div>
+    </main>
+
+    <!-- 手机端上传保活提示条 -->
+    <div id="upload-keepalive-tip" class="ld-banner ld-banner--info" role="status" hidden>
+      <div class="ld-banner-inner">
+        <svg class="ld-ico ld-ico--sm" aria-hidden="true"><use href="#lucide-alert-circle"></use></svg>
+        <span>上传中，建议保持页面在前台；大文件已开启断点续传，中断回来可继续</span>
+      </div>
+    </div>
+
+    <!-- 底部输入栏 -->
+    <!-- From Uiverse.io by alexruix - https://uiverse.io/alexruix/slippery-snail-18
+         MIT License, Copyright (c) alexruix (Alex Ruiz) -->
+    <footer id="composer-bar" class="ld-composer">
+      <div class="ld-composer-inner">
+        <div class="ld-composer-row">
+          <div class="ld-composer-tools">
+            <button id="btn-pick-image" class="ld-tool-btn" type="button" title="发送图片（原图无损）" aria-label="发送图片">
+              <svg class="ld-ico" aria-hidden="true"><use href="#lucide-image"></use></svg>
+            </button>
+            <button id="btn-pick-file" class="ld-tool-btn" type="button" title="发送文件" aria-label="发送文件">
+              <svg class="ld-ico" aria-hidden="true"><use href="#lucide-paperclip"></use></svg>
+            </button>
+          </div>
+          <div class="ld-float-group">
+            <textarea id="text-input" name="text" class="ld-float-input" rows="1" autocomplete="off" placeholder=" "></textarea>
+            <label for="text-input" class="ld-float-label">输入文字，或粘贴文本 / 截图发送</label>
+          </div>
+          <button id="btn-send" class="ld-btn ld-btn--primary ld-send-btn" type="button" disabled aria-label="发送消息">
+            <svg class="ld-ico ld-ico--sm" aria-hidden="true"><use href="#lucide-send"></use></svg>
+            <span>发送</span>
+          </button>
+        </div>
+
+        <input id="input-image" type="file" accept="image/*" multiple hidden />
+        <input id="input-file" type="file" multiple hidden />
+      </div>
+    </footer>
+
+    <!-- 底部批量操作栏（多选模式显示） -->
+    <footer id="batch-bar" class="ld-batch-bar" hidden>
+      <div class="ld-batch-bar-inner">
+        <button id="btn-batch-copy" class="ld-batch-act" type="button" disabled>
+          <svg class="ld-ico" aria-hidden="true"><use href="#lucide-copy"></use></svg>
+          <span>合并复制</span>
+        </button>
+        <button id="btn-batch-zip" class="ld-batch-act" type="button" disabled>
+          <svg class="ld-ico" aria-hidden="true"><use href="#lucide-file-archive"></use></svg>
+          <span id="batch-zip-label">打包下载</span>
+        </button>
+        <button id="btn-batch-delete" class="ld-batch-act ld-batch-act--danger" type="button" disabled>
+          <svg class="ld-ico" aria-hidden="true"><use href="#lucide-trash-2"></use></svg>
+          <span>批量删除</span>
+        </button>
+      </div>
+    </footer>
+
+    <!-- 桌面端全窗口拖拽蒙层 -->
+    <div id="drop-overlay" class="ld-drop-overlay" hidden>
+      <div class="ld-drop-card">
+        <div class="ld-drop-badge">
+          <svg class="ld-ico ld-ico--xl" aria-hidden="true"><use href="#lucide-upload-cloud"></use></svg>
+        </div>
+        <p class="ld-drop-title">松手发送文件</p>
+        <p class="ld-drop-sub">零拷贝直发，不额外占用磁盘空间</p>
+      </div>
+    </div>
+
+    <!-- 配对二维码弹窗 -->
+    <div id="qr-modal" class="ld-modal" hidden role="dialog" aria-modal="true" aria-labelledby="qr-title">
+      <div class="ld-scrim" data-close="qr-modal"></div>
+      <div class="ld-dialog ld-dialog--qr">
+        <div class="ld-dialog-head">
+          <div class="ld-dialog-head-main">
+            <span class="ld-dialog-badge ld-dialog-badge--accent" aria-hidden="true">
+              <svg class="ld-ico ld-ico--sm"><use href="#lucide-qr-code"></use></svg>
+            </span>
+            <h2 id="qr-title" class="ld-dialog-title">手机扫码连接</h2>
+          </div>
+          <button class="ld-icon-btn ld-icon-btn--sm" type="button" data-close="qr-modal" aria-label="关闭弹窗">
+            <svg class="ld-ico ld-ico--sm" aria-hidden="true"><use href="#lucide-x"></use></svg>
+          </button>
+        </div>
+
+        <div class="ld-dialog-body ld-qr-body">
+          <div class="ld-qr-frame">
+            <img id="qr-img" alt="局域网配对二维码" />
+          </div>
+          <button id="qr-addr" class="ld-qr-addr ld-tabular" type="button" title="点击复制局域网地址">--</button>
+          <div id="qr-timer" class="ld-qr-timer ld-tabular">配对码 5 分钟内有效</div>
+          <p class="ld-qr-note">手机连同一 Wi-Fi 用浏览器扫码即可，首次扫码后添加到桌面下次免重复扫码。</p>
+
+          <details class="ld-troubleshoot">
+            <summary>连不上？查看排查说明</summary>
+            <div class="ld-troubleshoot-body">
+              <p>1. Win11 默认常将 Wi-Fi 设为「公用网络」并拦入站，请到系统网络设置将其改为「专用网络」。</p>
+              <p>2. 校园网、酒店等开启 AP 隔离的公共 Wi-Fi 不支持局域网互访。</p>
+            </div>
+          </details>
+        </div>
+
+        <div class="ld-dialog-foot">
+          <button id="btn-auth-reset" type="button" class="ld-btn ld-btn--danger-ghost">重置口令</button>
+          <button id="btn-qr-refresh" type="button" class="ld-btn ld-btn--secondary">刷新二维码</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 删除二次确认弹窗（单条 / 批量共用） -->
+    <div id="delete-modal" class="ld-modal" hidden role="dialog" aria-modal="true" aria-labelledby="delete-title" aria-describedby="delete-desc">
+      <div class="ld-scrim" data-close="delete-modal"></div>
+      <div class="ld-dialog">
+        <div class="ld-dialog-head">
+          <div class="ld-dialog-head-main">
+            <span class="ld-dialog-badge ld-dialog-badge--danger" aria-hidden="true">
+              <svg class="ld-ico ld-ico--sm"><use href="#lucide-trash-2"></use></svg>
+            </span>
+            <h2 id="delete-title" class="ld-dialog-title">删除记录</h2>
+          </div>
+          <button class="ld-icon-btn ld-icon-btn--sm" type="button" data-close="delete-modal" aria-label="关闭弹窗">
+            <svg class="ld-ico ld-ico--sm" aria-hidden="true"><use href="#lucide-x"></use></svg>
+          </button>
+        </div>
+
+        <div class="ld-dialog-body">
+          <p id="delete-desc" class="ld-dialog-desc">确定要删除这条消息吗？</p>
+          <!-- From Uiverse.io by Nawsome - https://uiverse.io/Nawsome/heavy-cheetah-95
+               MIT License, Copyright (c) Nawsome -->
+          <label id="delete-file-opt" class="ld-check-card" hidden>
+            <span class="ld-cheetah-box">
+              <input id="chk-delete-single-files" type="checkbox" />
+              <span class="ld-cheetah-fill" aria-hidden="true"></span>
+            </span>
+            <span>同时删除保存目录里已接收的文件（不会删除电脑原文件）</span>
+          </label>
+        </div>
+
+        <div class="ld-dialog-foot">
+          <button type="button" class="ld-btn ld-btn--secondary" data-close="delete-modal">取消</button>
+          <button id="btn-delete-confirm" type="button" class="ld-emu-del" data-label="确认删除" title="确认删除" aria-label="确认删除">
+            <svg viewBox="0 0 448 512" class="ld-emu-svg" aria-hidden="true"><path d="M135.2 17.7L128 32H32C14.3 32 0 46.3 0 64S14.3 96 32 96H416c17.7 0 32-14.3 32-32s-14.3-32-32-32H320l-7.2-14.3C307.4 6.8 296.3 0 284.2 0H163.8c-12.1 0-23.2 6.8-28.6 17.7zM416 128H32L53.2 467c1.6 25.3 22.6 45 47.9 45H346.9c25.3 0 46.3-19.7 47.9-45L416 128z"></path></svg>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 清空历史确认弹窗 -->
+    <div id="clear-modal" class="ld-modal" hidden role="dialog" aria-modal="true" aria-labelledby="clear-title" aria-describedby="clear-desc">
+      <div class="ld-scrim" data-close="clear-modal"></div>
+      <div class="ld-dialog">
+        <div class="ld-dialog-head">
+          <div class="ld-dialog-head-main">
+            <span class="ld-dialog-badge ld-dialog-badge--danger" aria-hidden="true">
+              <svg class="ld-ico ld-ico--sm"><use href="#lucide-trash-2"></use></svg>
+            </span>
+            <h2 id="clear-title" class="ld-dialog-title">清空历史记录</h2>
+          </div>
+          <button class="ld-icon-btn ld-icon-btn--sm" type="button" data-close="clear-modal" aria-label="关闭弹窗">
+            <svg class="ld-ico ld-ico--sm" aria-hidden="true"><use href="#lucide-x"></use></svg>
+          </button>
+        </div>
+
+        <div class="ld-dialog-body">
+          <p id="clear-desc" class="ld-dialog-desc">将清空消息流中的所有历史记录，默认保留磁盘中已保存的文件。</p>
+          <label class="ld-check-card">
+            <span class="ld-cheetah-box">
+              <input id="chk-delete-files" type="checkbox" />
+              <span class="ld-cheetah-fill" aria-hidden="true"></span>
+            </span>
+            <span>同时删除保存目录里已接收的文件（不会删除电脑原文件）</span>
+          </label>
+        </div>
+
+        <div class="ld-dialog-foot">
+          <button type="button" class="ld-btn ld-btn--secondary" data-close="clear-modal">取消</button>
+          <button id="btn-clear-confirm" type="button" class="ld-emu-del" data-label="确认清空" title="确认清空" aria-label="确认清空">
+            <svg viewBox="0 0 448 512" class="ld-emu-svg" aria-hidden="true"><path d="M135.2 17.7L128 32H32C14.3 32 0 46.3 0 64S14.3 96 32 96H416c17.7 0 32-14.3 32-32s-14.3-32-32-32H320l-7.2-14.3C307.4 6.8 296.3 0 284.2 0H163.8c-12.1 0-23.2 6.8-28.6 17.7zM416 128H32L53.2 467c1.6 25.3 22.6 45 47.9 45H346.9c25.3 0 46.3-19.7 47.9-45L416 128z"></path></svg>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 原图全屏预览 Gallery -->
+    <div id="image-gallery" class="ld-gallery" hidden role="dialog" aria-modal="true" aria-label="原图预览">
+      <div class="ld-gallery-top">
+        <span id="gallery-name" class="ld-gallery-name"></span>
+        <button id="btn-gallery-close" class="ld-gallery-close" type="button" aria-label="关闭预览">
+          <svg class="ld-ico" aria-hidden="true"><use href="#lucide-x"></use></svg>
+        </button>
+      </div>
+      <div id="gallery-stage" class="ld-gallery-stage">
+        <img id="gallery-img" alt="原图预览" />
+      </div>
+      <!-- From Uiverse.io by nazar-gavrylyk - https://uiverse.io/nazar-gavrylyk/evil-dragon-24
+           MIT License, Copyright (c) nazar-gavrylyk (Nazar) -->
+      <div id="gallery-opr" class="ld-gallery-opr"></div>
+    </div>
+
+    <!-- 轻提示 Toast -->
+    <div id="toast" class="ld-toast" hidden role="status" aria-live="polite">
+      <svg id="toast-ico" class="ld-ico ld-ico--sm" aria-hidden="true"><use href="#lucide-check"></use></svg>
+      <span id="toast-text"></span>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
