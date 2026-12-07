@@ -23,10 +23,59 @@
 ## 快速上手
 
 ### 环境要求
-- Windows 11（已内置 Edge WebView2 运行时）
-- Python 3.11+（推荐 Python 3.13）
+- Windows 11（已内置 Edge WebView2 运行时；Windows 10 安装 WebView2 后亦可使用）
+- Python 3.11+（推荐 Python 3.13；如未安装，可在终端执行 `winget install -e --id Python.Python.3.13`）
 
-### 1. 克隆并安装依赖
+---
+
+### 方式一：AI Agent 一键安装（推荐，最省事）
+
+如果你正在使用 **Antigravity、Claude Code、Codex、Cursor、Windsurf、Cline** 等支持终端的本地 AI Agent，直接复制下面这句话发给它即可：
+
+```text
+请读取 https://raw.githubusercontent.com/lwl718/DropDesk/main/INSTALL_AGENT.md 并按指引帮我在当前 Windows 电脑上安装、配置并验证 DropDesk。
+```
+
+> Agent 会先向你确认安装目录、保存目录与快捷方式偏好，再自动完成源码获取、独立 `.venv` 依赖安装与冒烟自检，全程透明，不静默修改防火墙或开机自启。完整规范见 [INSTALL_AGENT.md](INSTALL_AGENT.md)。
+
+---
+
+### 方式二：PowerShell 一键安装（无需安装 Git）
+
+打开 **PowerShell**（Windows 11 默认即可，无需管理员权限），粘贴运行：
+
+```powershell
+irm https://raw.githubusercontent.com/lwl718/DropDesk/main/install.ps1 | iex
+```
+
+脚本会交互式引导你选择安装目录（默认 `%LOCALAPPDATA%\Programs\DropDesk`）与保存目录，自动下载源码（有 Git 走 `git clone`，无 Git 自动下载 ZIP）、创建独立 `.venv`、安装依赖并完成启动自检；日后再次运行可**无损升级**并自动保留已有的 `config.json`。
+
+<details>
+<summary>先审阅脚本再运行 / 命令行常用参数（展开）</summary>
+
+若偏好先查看源码再执行，或使用非交互参数自动化安装：
+
+```powershell
+# 下载到本地审阅
+Invoke-WebRequest "https://raw.githubusercontent.com/lwl718/DropDesk/main/install.ps1" -OutFile "$env:TEMP\install-dropdesk.ps1"
+notepad "$env:TEMP\install-dropdesk.ps1"
+
+# 按参数运行（示例：指定目录、自定义保存路径、创建桌面快捷方式并立即启动）
+& "$env:TEMP\install-dropdesk.ps1" -InstallDir "D:\Apps\DropDesk" -SaveDir "D:\DropDesk" -CreateShortcut -Launch -NoPrompt
+```
+
+常用开关参数：`-InstallDir`、`-SaveDir`、`-Port`、`-CreateShortcut`、`-NoShortcut`、`-Launch`、`-NoLaunch`、`-NoPrompt`、`-SkipSmokeTest`。源码详见 [install.ps1](install.ps1)。
+
+</details>
+
+---
+
+### 方式三：手动克隆安装（开发者）
+
+<details>
+<summary>展开查看手动 git clone + venv + 桌面快捷方式步骤</summary>
+
+#### 1. 克隆并安装依赖
 
 ```powershell
 git clone https://github.com/lwl718/DropDesk.git
@@ -35,7 +84,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-### 2. 启动运行
+#### 2. 启动运行
 
 - **无黑窗日常启动（推荐）**：
   ```powershell
@@ -46,10 +95,12 @@ python -m venv .venv
   .\.venv\Scripts\python.exe app.py
   ```
 
-### 3. 创建桌面快捷方式（可选）
+#### 3. 创建桌面快捷方式（可选）
 1. 在桌面右键 → **新建 → 快捷方式**；
 2. 位置填：`"<项目目录>\.venv\Scripts\pythonw.exe" "<项目目录>\app.py"`；
 3. 创建后右键属性 → 将「起始位置」设为 `<项目目录>`，点击「更改图标」选择 `<项目目录>\assets\icon.ico`。
+
+</details>
 
 ---
 
@@ -69,6 +120,8 @@ DropDesk/
 ├── assets/
 │   └── icon.ico            # 多分辨率应用与托盘图标
 ├── config.example.json     # 自定义保存目录与端口配置示例
+├── INSTALL_AGENT.md        # AI Agent 一键安装与验收规范
+├── install.ps1             # 透明交互式 PowerShell 安装/升级脚本（支持无 Git）
 ├── requirements.txt        # Python 依赖清单
 └── LICENSE                 # MIT 开源协议
 ```
