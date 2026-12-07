@@ -9,7 +9,7 @@
 - **手机零安装、免重复扫码**：电脑端按需弹出 5 分钟有效配对二维码，手机连接同一 Wi-Fi 用浏览器扫码即可进入；扫码后种下 30 天 `HttpOnly` 签名 Cookie，添加到手机桌面后同 Wi-Fi 下次直接点开免重扫；随时可一键「重置口令」让旧设备立即全部下线。
 - **消息流双向实时同步**：对标文件传输助手的极简时间线，支持多行文字、URL 自动识别、原图缩略图预览与大图查看、大文件进度与速率显示；内置 15 秒双向 WebSocket 心跳与回前台 `after_id` 增量补齐，切后台不丢消息。
 - **原图零压缩 & 大文件断点续传**：
-  - `< 16 MB` 走流式单请求直传；`\ge 16 MB` 自动启用 **8 MB 分片断点续传**（服务端持久化偏移量并自动截断半截脏字节，支持自动重试、回前台续传与传输中随时取消）；
+  - `< 16 MB` 走流式单请求直传；`≥ 16 MB` 自动启用 **8 MB 分片断点续传**（服务端持久化偏移量并自动截断半截脏字节，支持自动重试、回前台续传与传输中随时取消）；
   - 下载走 `aiohttp.web.FileResponse` 原生 `Range` 续传 + 单文件短签名，兼容安卓系统下载管理器后台下载；
   - 电脑端拖拽或选文件走**零拷贝路径引用**，发送数 GB 大文件不重复占用硬盘空间。
 - **批量处理 & 防误删护城河**：支持多选消息一键合并复制文字、多文件 `ZIP_STORED` 极速打包下载与批量删除；单条/批量删除与清空历史均带二次确认，默认保留磁盘文件，且代码级锁死**绝不删除电脑零拷贝引用的原始文件**。
@@ -36,7 +36,7 @@
 请读取 https://raw.githubusercontent.com/lwl718/DropDesk/main/INSTALL_AGENT.md 并按指引帮我在当前 Windows 电脑上安装、配置并验证 DropDesk。
 ```
 
-> Agent 会先向你确认安装目录、保存目录与快捷方式偏好，再自动完成源码获取、独立 `.venv` 依赖安装与冒烟自检，全程透明，不静默修改防火墙或开机自启。完整规范见 [INSTALL_AGENT.md](INSTALL_AGENT.md)。
+> Agent 会先向你确认安装目录与保存目录偏好，再自动完成源码获取、独立 `.venv` 依赖安装与冒烟自检，并在收尾输出可直接复制的启动与快捷方式命令；全程透明，不静默修改防火墙、桌面 `.lnk` 或开机自启。完整规范见 [INSTALL_AGENT.md](INSTALL_AGENT.md)。
 
 ---
 
@@ -48,23 +48,23 @@
 irm https://raw.githubusercontent.com/lwl718/DropDesk/main/install.ps1 | iex
 ```
 
-脚本会交互式引导你选择安装目录（默认 `%LOCALAPPDATA%\Programs\DropDesk`）与保存目录，自动下载源码（有 Git 走 `git clone`，无 Git 自动下载 ZIP）、创建独立 `.venv`、安装依赖并完成启动自检；日后再次运行可**无损升级**并自动保留已有的 `config.json`。
+脚本会交互式引导你选择安装目录（默认 `%LOCALAPPDATA%\Programs\DropDesk`）与保存目录，自动下载源码（有 Git 走 `git clone`，无 Git 自动下载 ZIP）、创建独立 `.venv`、安装依赖并完成启动自检；为避免触发杀软行为误报，脚本**不主动写入桌面快捷方式或后台常驻进程**，装完后会在终端直接打印可一键复制的启动与快捷方式命令。日后再次运行可**无损升级**并自动保留已有的 `config.json`。
 
 <details>
 <summary>先审阅脚本再运行 / 命令行常用参数（展开）</summary>
 
-若偏好先查看源码再执行，或使用非交互参数自动化安装：
+若偏好先查看源码再执行，或使用非交互参数自动化安装（自带 `-ExecutionPolicy Bypass` 兼容全新 Windows 11 默认执行策略）：
 
 ```powershell
 # 下载到本地审阅
-Invoke-WebRequest "https://raw.githubusercontent.com/lwl718/DropDesk/main/install.ps1" -OutFile "$env:TEMP\install-dropdesk.ps1"
+Invoke-WebRequest "https://raw.githubusercontent.com/lwl718/DropDesk/main/install.ps1" -OutFile "$env:TEMP\install-dropdesk.ps1" -UseBasicParsing
 notepad "$env:TEMP\install-dropdesk.ps1"
 
-# 按参数运行（示例：指定目录、自定义保存路径、创建桌面快捷方式并立即启动）
-& "$env:TEMP\install-dropdesk.ps1" -InstallDir "D:\Apps\DropDesk" -SaveDir "D:\DropDesk" -CreateShortcut -Launch -NoPrompt
+# 按参数运行（示例：指定目录、自定义保存路径、静默跳过交互）
+powershell -ExecutionPolicy Bypass -File "$env:TEMP\install-dropdesk.ps1" -InstallDir "D:\Apps\DropDesk" -SaveDir "D:\DropDesk" -NoPrompt
 ```
 
-常用开关参数：`-InstallDir`、`-SaveDir`、`-Port`、`-CreateShortcut`、`-NoShortcut`、`-Launch`、`-NoLaunch`、`-NoPrompt`、`-SkipSmokeTest`。源码详见 [install.ps1](install.ps1)。
+常用参数：`-InstallDir`、`-SaveDir`、`-Port`、`-Ref`、`-NoPrompt`、`-SkipSmokeTest`。如在旧版 Windows 10 PowerShell 5.1 遇 TLS 报错，先执行 `[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12` 后再拉取。源码详见 [install.ps1](install.ps1)。
 
 </details>
 

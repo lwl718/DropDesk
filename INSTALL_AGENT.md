@@ -9,11 +9,12 @@
 1. **先确认偏好，不擅自拍板**：执行写入前，如用户未在指令中指定，请先用一句话确认以下 3 项偏好（若用户说明「全部默认」，直接采用默认值）：
    - **安装目录**：默认 `%LOCALAPPDATA%\Programs\DropDesk`（例如也可指定 `D:\Apps\DropDesk`）
    - **文件接收目录**：默认使用系统「下载」目录下的 `DropDesk`（若用户指定其他路径，则写入 `config.json`）
-   - **桌面快捷方式 & 安装后启动**：默认询问是否创建桌面快捷方式以及安装完成后是否立即打开窗口
-2. **禁止高敏与静默修改**：
+   - **桌面快捷方式 & 安装后启动**：默认告知用户快捷方式命令与启动命令，不静默写 `.lnk` 或静默常驻拉起
+2. **禁止高敏与杀软易误报动作**：
    - 严禁静默修改 Windows 防火墙规则、停用安全软件、写入系统开机自启或向 `Program Files` 写入；
    - 严禁使用 `-EncodedCommand`（Base64 命令）或 `-WindowStyle Hidden` 隐身启动进程；
-   - 严禁强杀（`taskkill` / `Stop-Process`）正在运行的 DropDesk 进程：若检测到已有实例运行，请先提醒用户从系统托盘右键「退出」后再继续。
+   - 严禁强杀（`taskkill` / `Stop-Process`）正在运行的 DropDesk 进程：若检测到已有实例运行，请先提醒用户从系统托盘右键「退出」后再继续；
+   - **避免同进程串联高敏链**：严禁在一条命令中串联「网络下载脚本 + 写桌面 `.lnk` + 后台拉起 `pythonw.exe`」（卡巴斯基等杀软易将其误报为行为异常）。如需创建桌面快捷方式，优先在安装完成后把下方标准 PowerShell 命令输出给用户自行粘贴执行。
 3. **保护已有数据**：升级已有安装时，绝不覆盖或删除用户已有的 `config.json`、`%LOCALAPPDATA%\DropDesk\dropdesk.db` 及用户接收文件目录。
 
 ---
@@ -34,23 +35,25 @@
 
 ---
 
-## 三、安装流程（推荐直接调用仓库内透明脚本，或手动分步执行）
+## 三、安装流程（推荐先下载审阅脚本再执行，或手动分步安装）
 
-### 方式 A：使用透明安装脚本 `install.ps1`（最省事，支持无 Git 环境）
+### 方式 A：先下载审阅再执行 `install.ps1`（最省事，支持无 Git 环境）
 
-1. 先将脚本下载到临时位置或克隆仓库后审阅确认，再用显式参数非交互执行（不会静默建快捷方式，也不会静默后台拉起）：
+1. 先将脚本下载到临时文件并读取核验内容（勿直接内存盲跑）：
    ```powershell
-   $script = Invoke-RestMethod "https://raw.githubusercontent.com/lwl718/DropDesk/main/install.ps1"
-   & ([scriptblock]::Create($script)) -InstallDir "<安装目录>" -NoPrompt
+   Invoke-WebRequest "https://raw.githubusercontent.com/lwl718/DropDesk/main/install.ps1" -OutFile "$env:TEMP\install-dropdesk.ps1" -UseBasicParsing
+   ```
+2. 审阅确认脚本内容正常后，使用显式 `-ExecutionPolicy Bypass -File` 与 `-NoPrompt` 非交互执行（兼容全新 Windows 11 默认的 `Restricted` 策略，脚本只负责下载、建 `.venv`、装依赖、写 `config.json` 与冒烟自检，不会碰桌面 `.lnk` 或后台拉起）：
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File "$env:TEMP\install-dropdesk.ps1" -InstallDir "<安装目录>" -NoPrompt
    ```
    - 如用户指定了自定义接收目录，追加 `-SaveDir "<保存目录>"`；
    - 如用户指定了自定义端口，追加 `-Port <端口号>`；
-   - 如用户明确同意创建桌面快捷方式，追加 `-CreateShortcut`；
-   - 如用户明确同意安装后立即启动，追加 `-Launch`。
+   - 执行完毕后清理临时脚本：`Remove-Item "$env:TEMP\install-dropdesk.ps1" -ErrorAction SilentlyContinue`。
 
 ### 方式 B：标准手动分步安装（无需运行 `.ps1`）
 
-当环境策略不允许执行 PowerShell 脚本或偏好逐条命令可控时，按以下 4 步执行：
+当环境策略不允许执行 PowerShell 脚本或偏好逐条命令可控时，按以下 3 步执行：
 
 1. **获取源码**：
    - 有 `git`：
@@ -76,12 +79,6 @@
      ```
    - 仅保留用户实际需要覆盖的字段即可；若全走默认则无需创建 `config.json`。
 
-4. **可选桌面快捷方式（仅在用户确认后执行）**：
-   - 目标：`"<安装目录>\.venv\Scripts\pythonw.exe"`
-   - 参数：`"<安装目录>\app.py"`
-   - 起始位置：`<安装目录>`
-   - 图标：`<安装目录>\assets\icon.ico`
-
 ---
 
 ## 四、验收自检（必做）
@@ -98,12 +95,26 @@
 
 ---
 
-## 五、交付汇报清单
+## 五、交付汇报与快捷方式命令
 
 安装与自检通过后，向用户简明汇报：
-1. **实际安装目录**、**接收文件保存目录**以及（如已创建）**桌面快捷方式路径**；
-2. **日常启动命令**：`"<安装目录>\.venv\Scripts\pythonw.exe" "<安装目录>\app.py"`（若用户希望立即使用，征得同意后可直接以常规前台方式拉起）；
-3. **首次手机扫码配对提醒**：
+1. **实际安装目录**与**接收文件保存目录**；
+2. **日常启动命令**：
+   ```powershell
+   & '<安装目录>\.venv\Scripts\pythonw.exe' '<安装目录>\app.py'
+   ```
+3. **可选桌面快捷方式命令**（推荐输出给用户在本地 PowerShell 直接粘贴执行，避免 Agent 进程写桌面 `.lnk` 触发杀软误报）：
+   ```powershell
+   $s = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) 'DropDesk.lnk'))
+   $s.TargetPath = '<安装目录>\.venv\Scripts\pythonw.exe'
+   $s.Arguments = '"<安装目录>\app.py"'
+   $s.WorkingDirectory = '<安装目录>'
+   $s.IconLocation = '<安装目录>\assets\icon.ico,0'
+   $s.Description = 'DropDesk LAN File & Text Transfer Assistant'
+   $s.Save()
+   ```
+   （将第一行中的 `'Desktop'` 改为 `'Programs'` 即可同步添加到开始菜单。）
+4. **首次手机扫码配对提醒**：
    - 手机与电脑需连接**同一局域网 Wi-Fi**（不支持开启 AP 隔离的校园网/酒店公共 Wi-Fi）；
    - Windows 11 请确认当前 Wi-Fi 在「设置 → 网络和 Internet → WLAN」中设为 **「专用网络」**；
    - 首次弹窗提示 Windows 防火墙时，勾选 **「专用网络」** 允许访问即可。

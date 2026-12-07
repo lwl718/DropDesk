@@ -8,13 +8,15 @@
     and runs a brief self-check (--smoke-exit).
 
     Safe by design:
-    - Never modifies Windows Firewall, startup registry keys, or Program Files.
-    - Never force-kills running processes or launches hidden windows.
+    - Never modifies Desktop shortcuts (.lnk), Windows Firewall, startup registry
+      keys, or Program Files.
+    - Never force-kills running processes or spawns persistent background apps;
+      prints copy-ready shortcut and launch commands upon completion instead.
     - Preserves existing config.json and user data during upgrades.
 .EXAMPLE
     irm https://raw.githubusercontent.com/lwl718/DropDesk/main/install.ps1 | iex
 .EXAMPLE
-    .\install.ps1 -InstallDir "D:\Apps\DropDesk" -SaveDir "D:\DropDesk" -NoPrompt
+    powershell -ExecutionPolicy Bypass -File .\install.ps1 -InstallDir "D:\Apps\DropDesk" -SaveDir "D:\DropDesk" -NoPrompt
 #>
 
 [CmdletBinding()]
@@ -23,10 +25,6 @@ param(
     [string]$SaveDir = "",
     [int]$Port = 0,
     [string]$Ref = "main",
-    [switch]$CreateShortcut,
-    [switch]$NoShortcut,
-    [switch]$Launch,
-    [switch]$NoLaunch,
     [switch]$NoPrompt,
     [switch]$SkipSmokeTest
 )
@@ -37,10 +35,6 @@ param(
         [string]$SaveDir,
         [int]$Port,
         [string]$Ref,
-        [switch]$CreateShortcut,
-        [switch]$NoShortcut,
-        [switch]$Launch,
-        [switch]$NoLaunch,
         [switch]$NoPrompt,
         [switch]$SkipSmokeTest
     )
@@ -310,36 +304,8 @@ param(
         Write-Ok "Updated config.json at $cfgPath"
     }
 
-    function New-DesktopShortcut([string]$TargetDir) {
-        $desktopDir = [Environment]::GetFolderPath("Desktop")
-        if ([string]::IsNullOrWhiteSpace($desktopDir) -or -not (Test-Path -LiteralPath $desktopDir)) {
-            Write-Warn "Desktop directory not found; skipped shortcut creation."
-            return $null
-        }
-        $lnkPath = Join-Path $desktopDir "DropDesk.lnk"
-        $pythonw = Join-Path $TargetDir ".venv\Scripts\pythonw.exe"
-        $appPy = Join-Path $TargetDir "app.py"
-        $iconPath = Join-Path $TargetDir "assets\icon.ico"
-
-        $shell = New-Object -ComObject WScript.Shell
-        $shortcut = $null
-        try {
-            $shortcut = $shell.CreateShortcut($lnkPath)
-            $shortcut.TargetPath = $pythonw
-            $shortcut.Arguments = "`"$appPy`""
-            $shortcut.WorkingDirectory = $TargetDir
-            $shortcut.Description = "DropDesk LAN File & Text Transfer Assistant"
-            if (Test-Path -LiteralPath $iconPath) {
-                $shortcut.IconLocation = "$iconPath,0"
-            }
-            $shortcut.Save()
-        } finally {
-            if ($null -ne $shortcut) {
-                [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($shortcut)
-            }
-            [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
-        }
-        return $lnkPath
+    function Escape-PsSingleQuoted([string]$Text) {
+        return $Text.Replace("'", "''")
     }
 
     # --- Main Execution ---
@@ -362,7 +328,7 @@ param(
 
     $interactive = Test-IsInteractiveSession
 
-    Write-Step "1/5 Checking prerequisites"
+    Write-Step "1/4 Checking prerequisites"
     if (Test-DropDeskRunning) {
         throw "DropDesk is currently running. Please exit it from the system tray first, then run this installer again."
     }
@@ -406,9 +372,12 @@ param(
         $SaveDir = $SaveDir.Trim().Trim('"')
     }
 
-    Write-Step "2/5 Downloading / updating DropDesk -> $InstallDir"
+    Write-Step "2/4 Downloading / updating DropDesk -> $InstallDir"
     $gitCmd = Get-Command "git.exe" -ErrorAction SilentlyContinue
-    $hasGitRepo = Test-Path -LiteralPath (Join-Path $InstallDir ".git")
+    $dirExists = Test-Path -LiteralPath $InstallDir
+    $existingItems = if ($dirExists) { @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue) } else { @() }
+    $isEmptyOrNew = (-not $dirExists) -or ($existingItems.Count -eq 0)
+    $hasGitRepo = $dirExists -and (Test-Path -LiteralPath (Join-Path $InstallDir ".git"))
 
     if ($hasGitRepo -and $null -ne $gitCmd) {
         $dirty = & $gitCmd.Source -C $InstallDir status --porcelain
@@ -421,22 +390,23 @@ param(
             throw "git pull failed with exit code $LASTEXITCODE."
         }
         Write-Ok "Updated git repository"
-    } elseif (-not (Test-Path -LiteralPath $InstallDir) -and $null -ne $gitCmd) {
+    } elseif ($isEmptyOrNew -and $null -ne $gitCmd) {
         Write-Host "    Cloning $repoUrl (branch/tag: $Ref)..."
         & $gitCmd.Source clone --depth 1 --branch $Ref $repoUrl $InstallDir
         if ($LASTEXITCODE -ne 0) {
             Write-Warn "git clone failed; falling back to ZIP archive download..."
-            if (Test-Path -LiteralPath $InstallDir) {
+            if ($dirExists) {
+                Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+            } elseif (Test-Path -LiteralPath $InstallDir) {
                 Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
             }
             Sync-SourceViaZip -TargetDir $InstallDir -GitRef $Ref
         }
         Write-Ok "Source ready at $InstallDir"
     } else {
-        if (Test-Path -LiteralPath $InstallDir) {
-            $existingItems = @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue)
+        if ($dirExists -and $existingItems.Count -gt 0) {
             $looksLikeDropDesk = Test-Path -LiteralPath (Join-Path $InstallDir "app.py")
-            if ($existingItems.Count -gt 0 -and -not $looksLikeDropDesk) {
+            if (-not $looksLikeDropDesk) {
                 throw "Target directory '$InstallDir' already exists and is not a DropDesk folder (missing app.py). Please pick an empty folder or a dedicated subfolder such as '$InstallDir\DropDesk'."
             }
         }
@@ -444,7 +414,7 @@ param(
         Write-Ok "Extracted source archive to $InstallDir (existing config.json and .venv preserved)"
     }
 
-    Write-Step "3/5 Setting up isolated Python virtual environment (.venv)"
+    Write-Step "3/4 Setting up isolated Python virtual environment (.venv)"
     $venvDir = Join-Path $InstallDir ".venv"
     $venvPython = Join-Path $venvDir "Scripts\python.exe"
     $venvPythonw = Join-Path $venvDir "Scripts\pythonw.exe"
@@ -468,7 +438,7 @@ param(
 
     Update-ConfigJson -TargetDir $InstallDir -CustomSaveDir $SaveDir -CustomPort $Port
 
-    Write-Step "4/5 Running self-check"
+    Write-Step "4/4 Running self-check"
     & $venvPython -c "import webview, aiohttp, pystray, PIL, segno; print('imports-ok')" | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "Dependency import check failed."
@@ -476,6 +446,7 @@ param(
     Write-Ok "Core modules verified (pywebview, aiohttp, pystray, Pillow, segno)"
 
     $appPy = Join-Path $InstallDir "app.py"
+    $iconPath = Join-Path $InstallDir "assets\icon.ico"
     if (-not $SkipSmokeTest) {
         Write-Host "    Running desktop smoke check (--smoke-exit 0.6)..."
         & $venvPython $appPy --smoke-exit 0.6
@@ -487,38 +458,10 @@ param(
         Write-Warn "Skipped desktop smoke check (-SkipSmokeTest)"
     }
 
-    Write-Step "5/5 Finalizing"
-    $shouldCreateShortcut = $false
-    if (-not $NoShortcut) {
-        if ($CreateShortcut) {
-            $shouldCreateShortcut = $true
-        } elseif ($interactive) {
-            $ans = Read-Host "Create a Desktop shortcut (DropDesk.lnk)? [y/N]"
-            if ($ans -match '^(y|yes)$') {
-                $shouldCreateShortcut = $true
-            }
-        }
-    }
-
-    $createdLnk = $null
-    if ($shouldCreateShortcut) {
-        $createdLnk = New-DesktopShortcut -TargetDir $InstallDir
-        if ($createdLnk) {
-            Write-Ok "Created Desktop shortcut: $createdLnk"
-        }
-    }
-
-    $shouldLaunch = $false
-    if (-not $NoLaunch) {
-        if ($Launch) {
-            $shouldLaunch = $true
-        } elseif ($interactive) {
-            $ansLaunch = Read-Host "Launch DropDesk now? [Y/n]"
-            if ([string]::IsNullOrWhiteSpace($ansLaunch) -or $ansLaunch -match '^(y|yes)$') {
-                $shouldLaunch = $true
-            }
-        }
-    }
+    $sqDir = Escape-PsSingleQuoted $InstallDir
+    $sqPyw = Escape-PsSingleQuoted $venvPythonw
+    $sqApp = Escape-PsSingleQuoted $appPy
+    $sqIco = Escape-PsSingleQuoted $iconPath
 
     Write-Host ""
     Write-Host "==============================================" -ForegroundColor Green
@@ -530,17 +473,13 @@ param(
     } else {
         Write-Host "  Save Dir    : Default (Windows Downloads\DropDesk or existing config.json)"
     }
-    if ($createdLnk) {
-        Write-Host "  Shortcut    : $createdLnk"
-    }
-    Write-Host "  Run Command : `"$venvPythonw`" `"$appPy`""
     Write-Host ""
-    Write-Host "  First-time LAN tip: Make sure your Windows 11 Wi-Fi profile is set to 'Private network'" -ForegroundColor DarkGray
+    Write-Host "  1) Launch DropDesk now:" -ForegroundColor Cyan
+    Write-Host "     & '$sqPyw' '$sqApp'" -ForegroundColor White
+    Write-Host ""
+    Write-Host "  2) Optional Desktop shortcut (paste into PowerShell):" -ForegroundColor Cyan
+    Write-Host "     `$s=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) 'DropDesk.lnk')); `$s.TargetPath='$sqPyw'; `$s.Arguments='`"$sqApp`"'; `$s.WorkingDirectory='$sqDir'; `$s.IconLocation='$sqIco,0'; `$s.Save()" -ForegroundColor White
+    Write-Host ""
+    Write-Host "  First-time LAN tip: Set your Windows 11 Wi-Fi profile to 'Private network'" -ForegroundColor DarkGray
     Write-Host "  and allow DropDesk on Private networks if Windows Firewall prompts." -ForegroundColor DarkGray
-
-    if ($shouldLaunch) {
-        Write-Host ""
-        Write-Host "Launching DropDesk..." -ForegroundColor Cyan
-        Start-Process -FilePath $venvPythonw -ArgumentList "`"$appPy`"" -WorkingDirectory $InstallDir
-    }
-} -InstallDir $InstallDir -SaveDir $SaveDir -Port $Port -Ref $Ref -CreateShortcut:$CreateShortcut -NoShortcut:$NoShortcut -Launch:$Launch -NoLaunch:$NoLaunch -NoPrompt:$NoPrompt -SkipSmokeTest:$SkipSmokeTest
+} -InstallDir $InstallDir -SaveDir $SaveDir -Port $Port -Ref $Ref -NoPrompt:$NoPrompt -SkipSmokeTest:$SkipSmokeTest
